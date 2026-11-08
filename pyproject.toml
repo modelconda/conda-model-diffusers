@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conda-model-diffusers"
+version = "0.1.0"
+description = "diffusers adapter for conda-model: pipeline layout, offline load, text-to-image generate"
+requires-python = ">=3.10"
+# No PyPI dependencies: conda provides conda-model-runtime, diffusers and torch (see the recipes).
+dependencies = []
+
+[tool.setuptools]
+packages = ["conda_model_diffusers"]
