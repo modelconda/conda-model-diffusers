@@ -26,6 +26,9 @@ from conda_model_plugin import subcommand
 from conda_model_runtime import cli, dispatch, ensure
 from conda_model_runtime.exceptions import InvalidPromptError, PointerValidationError
 
+from tests.helpers import file_entry
+from tests.helpers import pointer as shared_pointer
+
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = "4" * 40
 MODEL_INDEX = {
@@ -64,38 +67,26 @@ GENERATION = {
     "width": 64,
     "height": 64,
 }
-posix_only = pytest.mark.skipif(
-    os.name == "nt", reason="fake adapter scripts are POSIX shell"
-)
-
-
-def _file(filename: str) -> dict:
-    payload = PAYLOADS[filename]
-    return {
-        "filename": filename,
-        "source_url": f"https://example.invalid/{REVISION}/{filename}",
-        "source_sha256": sha256(payload).hexdigest(),
-        "size_bytes": len(payload),
-    }
 
 
 def _pointer(**overrides) -> dict:
-    pointer = {
-        "schema_version": 2,
+    defaults = {
         "model_id": "tiny-image",
         "format": "diffusers",
         "quant": "f32",
         "engine": "diffusers-engine",
         "task": "text-to-image",
-        "license": "Apache-2.0",
         "source_revision": REVISION,
         "weights_subpath": "",
-        "files": [_file(name) for name in PAYLOADS],
+        "files": [
+            file_entry(name, PAYLOADS[name], revision=REVISION) for name in PAYLOADS
+        ],
         "layout": dict(LAYOUT),
         "generation": dict(GENERATION),
     }
-    pointer.update(overrides)
-    return pointer
+    result = shared_pointer(**defaults)
+    result.update(overrides)
+    return result
 
 
 @pytest.fixture
@@ -179,7 +170,7 @@ def fake_adapter(tmp_path, monkeypatch):
     return SimpleNamespace(prefix=prefix, script=script, record=record)
 
 
-@posix_only
+@pytest.mark.posix(reason="fake adapter scripts are POSIX shell")
 @pytest.mark.parametrize("msg_prefix", ["cm", "conda model"])
 def test_run_diffusers_hands_the_prompt_to_the_adapter(
     fake_adapter, monkeypatch, capfd, msg_prefix
@@ -206,7 +197,7 @@ def test_run_diffusers_hands_the_prompt_to_the_adapter(
     )  # the adapter's stdout, untouched
 
 
-@posix_only
+@pytest.mark.posix(reason="fake adapter scripts are POSIX shell")
 def test_run_diffusers_passes_an_absolute_output_and_the_passthrough(
     fake_adapter, monkeypatch, tmp_path
 ):
@@ -221,7 +212,7 @@ def test_run_diffusers_passes_an_absolute_output_and_the_passthrough(
     assert argv[-4:] == ["--output", str(tmp_path / "fox.png"), "--seed", "7"]
 
 
-@posix_only
+@pytest.mark.posix(reason="fake adapter scripts are POSIX shell")
 def test_run_diffusers_forwards_the_adapter_exit_status(
     fake_adapter, monkeypatch, capfd
 ):
