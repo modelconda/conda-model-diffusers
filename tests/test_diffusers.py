@@ -26,7 +26,7 @@ from conda_model_plugin import subcommand
 from conda_model_runtime import cli, dispatch, ensure
 from conda_model_runtime.exceptions import InvalidPromptError, PointerValidationError
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 REVISION = "4" * 40
 MODEL_INDEX = {
     "_class_name": "StubPipeline",
