@@ -1,4 +1,7 @@
-"""diffusers (text-to-image): runtime hand-off, front ends, adapter, layout and the pointer generator."""
+"""diffusers (text-to-image): the conda-model-diffusers adapter's requests, layout, driver and process.
+
+The runtime's hand-off to adapters is tested engine-agnostically in tests/runtime/test_python_adapter.py.
+"""
 
 from __future__ import annotations
 
@@ -19,9 +22,7 @@ from conda_model_diffusers.exceptions import (
     DiffusersOffloadError,
     GenerationRequestError,
 )
-from conda_model_plugin import subcommand
-from conda_model_runtime import cli, dispatch
-from conda_model_runtime.exceptions import InvalidPromptError
+from conda_model_runtime import dispatch
 
 from tests.helpers import file_entry
 from tests.helpers import pointer as shared_pointer
@@ -96,209 +97,6 @@ def weights(tmp_path: Path) -> tuple[Path, dict]:
         (directory / name).write_bytes(payload)
     (directory / "conda-model.json").write_text(json.dumps(pointer), encoding="utf-8")
     return directory, pointer
-
-
-# --- dispatch tables ---------------------------------------------------------------------------
-
-
-def _install_descriptor(prefix: Path) -> None:
-    source = ROOT / "recipes" / "diffusers-engine" / "conda-model-engine.json"
-    path = (
-        prefix / "share" / "conda-model" / "engines" / "diffusers-engine" / source.name
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-
-
-def test_text_to_image_resolves_to_the_diffusers_runner_only(tmp_path):
-    pointer = {"task": "text-to-image", "engine": "diffusers-engine"}
-    _install_descriptor(tmp_path)
-
-    assert (
-        dispatch._run_handler_for(pointer, str(tmp_path)).func
-        is dispatch._run_python_adapter
-    )
-    assert dispatch.serve_entry(str(tmp_path), pointer) is None
-    assert not dispatch.has_serve_path(str(tmp_path), pointer)
-    assert dispatch._chat_handler_for(pointer, str(tmp_path)) is None
-    assert (
-        dispatch._run_handler_for(
-            {"task": "text-generation", "engine": "diffusers-engine"}, str(tmp_path)
-        )
-        is None
-    )
-
-
-# --- runtime hand-off --------------------------------------------------------------------------
-
-_FAKE_ADAPTER = """#!/bin/sh
-printf '%s\\n' "$@" > "$DIFFUSERS_FAKE_DIR/argv"
-printf '%s' "$CONDA_MODEL_MSG_PREFIX" > "$DIFFUSERS_FAKE_DIR/msg_prefix"
-echo /out/image.png
-exit "${DIFFUSERS_FAKE_STATUS:-0}"
-"""
-
-
-@pytest.fixture
-def fake_adapter(tmp_path, monkeypatch):
-    prefix = tmp_path / "prefix"
-    script = prefix / "bin" / "python"
-    script.parent.mkdir(parents=True)
-    script.write_text(_FAKE_ADAPTER, encoding="utf-8")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    record = tmp_path / "record"
-    record.mkdir()
-    monkeypatch.setenv("DIFFUSERS_FAKE_DIR", str(record))
-    return SimpleNamespace(prefix=prefix, script=script, record=record)
-
-
-@pytest.mark.posix(reason="fake adapter scripts are POSIX shell")
-@pytest.mark.parametrize("msg_prefix", ["cm", "conda model"])
-def test_run_diffusers_hands_the_prompt_to_the_adapter(
-    fake_adapter, monkeypatch, capfd, msg_prefix
-):
-    monkeypatch.setattr(dispatch, "MSG_PREFIX", msg_prefix)
-
-    status = dispatch._run_python_adapter(
-        "conda_model_diffusers",
-        "text-to-image",
-        str(fake_adapter.prefix),
-        "/weights",
-        "a red fox",
-        None,
-        None,
-    )
-
-    assert status == 0
-    assert (fake_adapter.record / "argv").read_text().splitlines() == [
-        "-I",
-        "-m",
-        "conda_model_diffusers",
-        "generate",
-        str(fake_adapter.prefix),
-        "/weights",
-        "a red fox",
-    ]
-    assert (fake_adapter.record / "msg_prefix").read_text() == msg_prefix
-    assert (
-        capfd.readouterr().out == "/out/image.png\n"
-    )  # the adapter's stdout, untouched
-
-
-@pytest.mark.posix(reason="fake adapter scripts are POSIX shell")
-def test_run_diffusers_passes_an_absolute_output_and_the_passthrough(
-    fake_adapter, monkeypatch, tmp_path
-):
-    monkeypatch.chdir(tmp_path)
-
-    status = dispatch._run_python_adapter(
-        "conda_model_diffusers",
-        "text-to-image",
-        str(fake_adapter.prefix),
-        "/w",
-        "fox",
-        "fox.png",
-        ["--seed", "7"],
-    )
-
-    assert status == 0
-    argv = (fake_adapter.record / "argv").read_text().splitlines()
-    assert argv[-4:] == ["--output", str(tmp_path / "fox.png"), "--seed", "7"]
-
-
-@pytest.mark.posix(reason="fake adapter scripts are POSIX shell")
-def test_run_diffusers_forwards_the_adapter_exit_status(
-    fake_adapter, monkeypatch, capfd
-):
-    monkeypatch.setenv("DIFFUSERS_FAKE_STATUS", "2")
-
-    assert (
-        dispatch._run_python_adapter(
-            "conda_model_diffusers",
-            "text-to-image",
-            str(fake_adapter.prefix),
-            "/w",
-            "fox",
-        )
-        == 2
-    )
-    assert "conda_model_diffusers adapter failed" in capfd.readouterr().err
-
-
-def test_run_diffusers_reports_a_missing_adapter(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(
-        dispatch.subprocess,
-        "run",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not exec")),
-    )
-
-    assert (
-        dispatch._run_python_adapter(
-            "conda_model_diffusers", "text-to-image", str(tmp_path), "/w", "fox"
-        )
-        == 1
-    )
-    err = capsys.readouterr().err
-    assert f"Python not found in {tmp_path}" in err
-
-
-# --- front ends --------------------------------------------------------------------------------
-
-
-class _Handler:
-    def __init__(self):
-        self.calls: list[tuple] = []
-
-    def __call__(self, *args):
-        self.calls.append(args)
-        return 0
-
-
-@pytest.fixture
-def image_model(monkeypatch, tmp_path):
-    pointer = _pointer()
-    _install_descriptor(tmp_path)
-    monkeypatch.setattr(cli, "_self_prefix", lambda: str(tmp_path))
-    handler = _Handler()
-    monkeypatch.setattr(cli, "_load_pointer", lambda prefix, model: ("ptr", pointer))
-    monkeypatch.setattr(cli, "_pointer_task", lambda prefix, model: "text-to-image")
-    monkeypatch.setattr(cli, "_ensure_present", lambda *a, **k: "/w")
-    monkeypatch.setattr(
-        subcommand,
-        "_load_pointers",
-        lambda prefix: {"tiny-image": dict(pointer, _pointer_path="ptr")},
-    )
-    monkeypatch.setattr(subcommand, "_ensure_weights", lambda ptr, **k: "/w")
-    monkeypatch.setattr(dispatch, "_run_handler_for", lambda ptr, prefix: handler)
-    monkeypatch.setattr(subcommand, "_run_handler_for", lambda ptr, prefix: handler)
-    return handler
-
-
-def test_cm_chat_and_serve_refuse_with_a_run_hint(image_model, capsys):
-    assert cli.main(["chat", "tiny-image"]) == 2
-    err = capsys.readouterr().err
-    assert "text-to-image model -- there's no chat mode" in err
-    assert 'cm run tiny-image "a red fox in snow"' in err
-
-    assert cli.main(["serve", "tiny-image"]) == 1
-    err = capsys.readouterr().err
-    assert "has no serve path here" in err
-    assert "cm run tiny-image" in err
-
-
-def test_plugin_chat_and_serve_refuse(image_model, capsys):
-    assert subcommand._cmd_chat("/p", "tiny-image") == 2
-    err = capsys.readouterr().err
-    assert "text-to-image model -- there's no chat mode" in err
-    assert "vision" not in err
-
-    assert (
-        subcommand._cmd_serve(
-            cli._self_prefix(), "tiny-image", "127.0.0.1", "8080", None
-        )
-        == 1
-    )
-    assert "has no serve path" in capsys.readouterr().err
 
 
 # --- generation requests -----------------------------------------------------------------------
@@ -998,15 +796,3 @@ def test_adapter_help_does_not_import_torch_or_diffusers():
 
     assert proc.returncode == 0, proc.stderr
     assert "generate" in proc.stdout
-
-
-def test_invalid_prompt_from_the_runtime_handler(monkeypatch):
-    monkeypatch.setattr(
-        dispatch.subprocess,
-        "run",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not exec")),
-    )
-    with pytest.raises(InvalidPromptError):
-        dispatch._run_python_adapter(
-            "conda_model_diffusers", "text-to-image", "/p", "/w", "a\x00b"
-        )
