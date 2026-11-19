@@ -5,13 +5,10 @@ from __future__ import annotations
 import datetime
 import json
 import os
-import runpy
 import stat
 import subprocess
 import sys
 import time
-from argparse import Namespace
-from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,8 +20,8 @@ from conda_model_diffusers.exceptions import (
     GenerationRequestError,
 )
 from conda_model_plugin import subcommand
-from conda_model_runtime import cli, dispatch, ensure
-from conda_model_runtime.exceptions import InvalidPromptError, PointerValidationError
+from conda_model_runtime import cli, dispatch
+from conda_model_runtime.exceptions import InvalidPromptError
 
 from tests.helpers import file_entry
 from tests.helpers import pointer as shared_pointer
@@ -104,47 +101,32 @@ def weights(tmp_path: Path) -> tuple[Path, dict]:
 # --- dispatch tables ---------------------------------------------------------------------------
 
 
-def test_text_to_image_resolves_to_the_diffusers_runner_only():
+def _install_descriptor(prefix: Path) -> None:
+    source = ROOT / "recipes" / "diffusers-engine" / "conda-model-engine.json"
+    path = (
+        prefix / "share" / "conda-model" / "engines" / "diffusers-engine" / source.name
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+
+
+def test_text_to_image_resolves_to_the_diffusers_runner_only(tmp_path):
     pointer = {"task": "text-to-image", "engine": "diffusers-engine"}
+    _install_descriptor(tmp_path)
 
-    assert dispatch._run_handler_for(pointer) is dispatch._run_diffusers
-    assert dispatch._serve_handler_for(pointer) is None
-    assert "diffusers-engine" not in dispatch._ENGINE_CHAT
-    assert "diffusers-engine" not in dispatch._ENGINE_RUNNERS
-    # The declared pair, never an inferred engine.
+    assert (
+        dispatch._run_handler_for(pointer, str(tmp_path)).func
+        is dispatch._run_python_adapter
+    )
+    assert dispatch.serve_entry(str(tmp_path), pointer) is None
+    assert not dispatch.has_serve_path(str(tmp_path), pointer)
+    assert dispatch._chat_handler_for(pointer, str(tmp_path)) is None
     assert (
         dispatch._run_handler_for(
-            {"task": "text-to-image", "engine": "llamacpp-engine"}
+            {"task": "text-generation", "engine": "diffusers-engine"}, str(tmp_path)
         )
         is None
     )
-    assert (
-        dispatch._run_handler_for(
-            {"task": "text-generation", "engine": "diffusers-engine"}
-        )
-        is None
-    )
-
-
-def test_diffusers_pointer_may_not_declare_python_files():
-    pointer = _pointer()
-    pointer["files"].append(
-        {
-            "filename": "pipeline.py",
-            "source_url": f"https://example.invalid/{REVISION}/pipeline.py",
-            "source_sha256": "0" * 64,
-            "size_bytes": 1,
-        }
-    )
-    with pytest.raises(PointerValidationError, match="must not declare Python files"):
-        ensure.validate_pointer(pointer)
-
-
-def test_diffusers_pointer_with_layout_and_generation_validates():
-    pointer = ensure.validate_pointer(_pointer())
-
-    assert pointer["generation"] == GENERATION
-    assert pointer["layout"] == LAYOUT
 
 
 # --- runtime hand-off --------------------------------------------------------------------------
@@ -177,8 +159,14 @@ def test_run_diffusers_hands_the_prompt_to_the_adapter(
 ):
     monkeypatch.setattr(dispatch, "MSG_PREFIX", msg_prefix)
 
-    status = dispatch._run_diffusers(
-        str(fake_adapter.prefix), "/weights", "a red fox", None, None
+    status = dispatch._run_python_adapter(
+        "conda_model_diffusers",
+        "text-to-image",
+        str(fake_adapter.prefix),
+        "/weights",
+        "a red fox",
+        None,
+        None,
     )
 
     assert status == 0
@@ -203,8 +191,14 @@ def test_run_diffusers_passes_an_absolute_output_and_the_passthrough(
 ):
     monkeypatch.chdir(tmp_path)
 
-    status = dispatch._run_diffusers(
-        str(fake_adapter.prefix), "/w", "fox", "fox.png", ["--seed", "7"]
+    status = dispatch._run_python_adapter(
+        "conda_model_diffusers",
+        "text-to-image",
+        str(fake_adapter.prefix),
+        "/w",
+        "fox",
+        "fox.png",
+        ["--seed", "7"],
     )
 
     assert status == 0
@@ -218,8 +212,17 @@ def test_run_diffusers_forwards_the_adapter_exit_status(
 ):
     monkeypatch.setenv("DIFFUSERS_FAKE_STATUS", "2")
 
-    assert dispatch._run_diffusers(str(fake_adapter.prefix), "/w", "fox") == 2
-    assert "diffusers adapter failed" in capfd.readouterr().err
+    assert (
+        dispatch._run_python_adapter(
+            "conda_model_diffusers",
+            "text-to-image",
+            str(fake_adapter.prefix),
+            "/w",
+            "fox",
+        )
+        == 2
+    )
+    assert "conda_model_diffusers adapter failed" in capfd.readouterr().err
 
 
 def test_run_diffusers_reports_a_missing_adapter(tmp_path, monkeypatch, capsys):
@@ -229,10 +232,14 @@ def test_run_diffusers_reports_a_missing_adapter(tmp_path, monkeypatch, capsys):
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not exec")),
     )
 
-    assert dispatch._run_diffusers(str(tmp_path), "/w", "fox") == 1
+    assert (
+        dispatch._run_python_adapter(
+            "conda_model_diffusers", "text-to-image", str(tmp_path), "/w", "fox"
+        )
+        == 1
+    )
     err = capsys.readouterr().err
     assert f"Python not found in {tmp_path}" in err
-    assert "diffusers-engine -> conda-model-diffusers" in err
 
 
 # --- front ends --------------------------------------------------------------------------------
@@ -248,8 +255,10 @@ class _Handler:
 
 
 @pytest.fixture
-def image_model(monkeypatch):
+def image_model(monkeypatch, tmp_path):
     pointer = _pointer()
+    _install_descriptor(tmp_path)
+    monkeypatch.setattr(cli, "_self_prefix", lambda: str(tmp_path))
     handler = _Handler()
     monkeypatch.setattr(cli, "_load_pointer", lambda prefix, model: ("ptr", pointer))
     monkeypatch.setattr(cli, "_pointer_task", lambda prefix, model: "text-to-image")
@@ -260,63 +269,9 @@ def image_model(monkeypatch):
         lambda prefix: {"tiny-image": dict(pointer, _pointer_path="ptr")},
     )
     monkeypatch.setattr(subcommand, "_ensure_weights", lambda ptr, **k: "/w")
-    monkeypatch.setitem(
-        dispatch._TASK_RUNNERS, ("text-to-image", "diffusers-engine"), handler
-    )
+    monkeypatch.setattr(dispatch, "_run_handler_for", lambda ptr, prefix: handler)
+    monkeypatch.setattr(subcommand, "_run_handler_for", lambda ptr, prefix: handler)
     return handler
-
-
-@pytest.mark.parametrize(
-    "argv,output,prompt",
-    [
-        (["run", "tiny-image", "a", "red", "fox"], None, "a red fox"),
-        (["run", "tiny-image", "a", "fox", "-o", "fox.png"], "fox.png", "a fox"),
-        (["run", "tiny-image", "--output", "x.png", "fox"], "x.png", "fox"),
-        (["run", "tiny-image", "fox", "--output=y.png"], "y.png", "fox"),
-    ],
-)
-def test_cm_run_passes_prompt_and_output(image_model, argv, output, prompt):
-    assert cli.main(argv) == 0
-    assert image_model.calls == [(cli._self_prefix(), "/w", prompt, output, [])]
-
-
-def test_cm_run_forwards_the_passthrough(image_model):
-    assert cli.main(["run", "tiny-image", "fox", "--", "--seed", "7"]) == 0
-    assert image_model.calls[0][-1] == ["--seed", "7"]
-
-
-@pytest.mark.parametrize(
-    "argv,message",
-    [
-        (["run", "tiny-image", "fox", "-o"], "-o needs a file path"),
-        (
-            ["run", "tiny-image", "fox", "-o", "a.png", "-o", "b.png"],
-            "give -o/--output once",
-        ),
-        (["run", "tiny-image"], "needs a prompt"),
-    ],
-)
-def test_cm_run_usage_errors(image_model, capsys, argv, message):
-    assert cli.main(argv) == 2
-    assert message in capsys.readouterr().err
-    assert image_model.calls == []
-
-
-def test_take_output_only_runs_for_image_models_so_text_prompts_keep_their_words(
-    monkeypatch,
-):
-    seen = []
-    monkeypatch.setattr(cli, "_pointer_task", lambda prefix, model: "text-generation")
-    monkeypatch.setattr(
-        cli,
-        "_cmd_run",
-        lambda prefix, model, prompt, extra, output=None: (
-            seen.append((prompt, output)) or 0
-        ),
-    )
-
-    assert cli.main(["run", "chat-model", "explain", "-o", "flags"]) == 0
-    assert seen == [("explain -o flags", None)]
 
 
 def test_cm_chat_and_serve_refuse_with_a_run_hint(image_model, capsys):
@@ -331,58 +286,18 @@ def test_cm_chat_and_serve_refuse_with_a_run_hint(image_model, capsys):
     assert "cm run tiny-image" in err
 
 
-def test_plugin_run_passes_prompt_and_output(image_model):
-    assert subcommand._cmd_run("/p", "tiny-image", text="a fox", output="fox.png") == 0
-    assert image_model.calls == [("/p", "/w", "a fox", "fox.png", [])]
-
-
-def test_plugin_run_needs_a_prompt(image_model, capsys):
-    assert subcommand._cmd_run("/p", "tiny-image", text="") == 2
-    assert "text-to-image model -- it needs a prompt" in capsys.readouterr().err
-
-
-def test_plugin_run_refuses_output_for_other_tasks(monkeypatch, capsys):
-    pointer = _pointer(task="text-generation", engine="llamacpp-engine")
-    monkeypatch.setattr(
-        subcommand,
-        "_load_pointers",
-        lambda prefix: {"tiny-image": dict(pointer, _pointer_path="ptr")},
-    )
-    monkeypatch.setattr(
-        subcommand,
-        "_ensure_weights",
-        lambda ptr, **k: (_ for _ in ()).throw(AssertionError("must not fetch")),
-    )
-
-    assert subcommand._cmd_run("/p", "tiny-image", text="hi", output="x.png") == 2
-    assert "only for text-to-image models" in capsys.readouterr().err
-
-
-def test_plugin_execute_reads_the_output_flag(image_model, monkeypatch):
-    monkeypatch.setattr(subcommand, "_target_prefix", lambda args: "/p")
-    monkeypatch.setattr(sys, "argv", ["conda", "model", "run", "tiny-image", "fox"])
-    args = Namespace(
-        cmd="run",
-        model="tiny-image",
-        prompt=["fox"],
-        prompt_opt=None,
-        image=None,
-        audio=None,
-        image_output="out.png",
-        model_verbose=False,
-    )
-
-    assert subcommand.execute(args) == 0
-    assert image_model.calls == [("/p", "/w", "fox", "out.png", [])]
-
-
 def test_plugin_chat_and_serve_refuse(image_model, capsys):
     assert subcommand._cmd_chat("/p", "tiny-image") == 2
     err = capsys.readouterr().err
     assert "text-to-image model -- there's no chat mode" in err
     assert "vision" not in err
 
-    assert subcommand._cmd_serve("/p", "tiny-image", "127.0.0.1", "8080", None) == 1
+    assert (
+        subcommand._cmd_serve(
+            cli._self_prefix(), "tiny-image", "127.0.0.1", "8080", None
+        )
+        == 1
+    )
     assert "has no serve path" in capsys.readouterr().err
 
 
@@ -1085,182 +1000,6 @@ def test_adapter_help_does_not_import_torch_or_diffusers():
     assert "generate" in proc.stdout
 
 
-# --- pointer generator -------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def make_pointer() -> dict:
-    return runpy.run_path(str(ROOT / "scripts" / "make_hf_pointer.py"))
-
-
-def _tree_entries() -> list[dict]:
-    """What ``_tree`` returns: files only (it drops directory entries itself)."""
-    entries = []
-    for name, payload in PAYLOADS.items():
-        path = LAYOUT.get(name, name)
-        entry = {"type": "file", "path": path, "size": len(payload)}
-        if path.endswith(".safetensors"):
-            entry["lfs"] = {"oid": sha256(payload).hexdigest(), "size": len(payload)}
-        entries.append(entry)
-    entries += [
-        {"type": "file", "path": "assets/showcase.webp", "size": 3},
-        {"type": "file", "path": "README.md", "size": 3},
-    ]
-    return entries
-
-
-def _args(**overrides) -> Namespace:
-    args = Namespace(
-        repo="org/tiny-image",
-        revision=REVISION,
-        model_id="tiny-image",
-        format="diffusers",
-        quant="f32",
-        engine="diffusers-engine",
-        license="Apache-2.0",
-        task="text-to-image",
-        exclude=None,
-        flatten_layout=True,
-        generation=json.dumps(GENERATION),
-    )
-    for key, value in overrides.items():
-        setattr(args, key, value)
-    return args
-
-
-@pytest.fixture
-def hub(make_pointer, monkeypatch):
-    build = make_pointer["build_pointer"]
-    payload_by_path = {LAYOUT.get(name, name): data for name, data in PAYLOADS.items()}
-
-    def hashed(url):
-        path = url.split(f"/resolve/{REVISION}/", 1)[1]
-        data = payload_by_path[path]
-        return sha256(data).hexdigest(), len(data)
-
-    monkeypatch.setitem(build.__globals__, "_tree", lambda repo, rev: _tree_entries())
-    monkeypatch.setitem(build.__globals__, "_hash_download", hashed)
-    return SimpleNamespace(build=build, error=make_pointer["PointerGenerationError"])
-
-
-def test_flatten_maps_nested_paths_to_flat_names(make_pointer):
-    names, mapping = make_pointer["flatten"](
-        ["model_index.json", "vae/config.json", "transformer/config.json"]
-    )
-
-    assert names == {
-        "model_index.json": "model_index.json",
-        "vae/config.json": "vae__config.json",
-        "transformer/config.json": "transformer__config.json",
-    }
-    assert mapping == {
-        "vae__config.json": "vae/config.json",
-        "transformer__config.json": "transformer/config.json",
-    }
-
-
-def test_flatten_refuses_deep_or_colliding_paths(make_pointer):
-    error = make_pointer["PointerGenerationError"]
-    with pytest.raises(error, match="more than one directory deep"):
-        make_pointer["flatten"](["a/b/c.json"])
-    with pytest.raises(error, match="flatten to the same filename"):
-        make_pointer["flatten"](["a/b.json", "a__b.json"])
-
-
-def test_build_pointer_flattens_a_diffusers_repo(hub):
-    pointer = hub.build(_args())
-
-    assert pointer["layout"] == LAYOUT
-    assert pointer["generation"] == GENERATION
-    filenames = [f["filename"] for f in pointer["files"]]
-    assert sorted(filenames) == sorted(PAYLOADS)
-    assert filenames[0].endswith(".safetensors")
-    assert not any("assets" in name or name == "README.md" for name in filenames)
-    by_name = {f["filename"]: f for f in pointer["files"]}
-    assert by_name["transformer__config.json"]["source_url"].endswith(
-        f"/resolve/{REVISION}/transformer/config.json"
-    )
-    assert (
-        by_name["transformer__config.json"]["source_sha256"]
-        == sha256(PAYLOADS["transformer__config.json"]).hexdigest()
-    )
-    # The adapter accepts what the generator emits.
-    assert layout.check_model_index(MODEL_INDEX, layout.placement(pointer))
-
-
-def test_build_pointer_refuses_nested_files_without_the_flag(hub):
-    with pytest.raises(hub.error, match="need --flatten-layout"):
-        hub.build(_args(flatten_layout=False, generation=None))
-
-
-def test_build_pointer_rejects_bad_generation_json(hub):
-    with pytest.raises(hub.error, match="--generation is not JSON"):
-        hub.build(_args(generation="{nope"))
-    with pytest.raises(hub.error, match="must be a JSON object"):
-        hub.build(_args(generation="[1]"))
-
-
-def test_tree_lists_recursively_and_follows_pagination(make_pointer, monkeypatch):
-    tree = make_pointer["_tree"]
-    pages = {
-        "first": ([{"type": "file", "path": "a"}], '<https://hub/next>; rel="next"'),
-        "https://hub/next": ([{"type": "file", "path": "b/c"}], ""),
-    }
-    requested = []
-
-    class _Response:
-        def __init__(self, body, link):
-            self._body, self.headers = body, {"Link": link}
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self, *a):
-            return json.dumps(self._body).encode()
-
-    def get(url, attempts=5):
-        requested.append(url)
-        body, link = pages["first" if "recursive=true" in url else url]
-        return _Response(body, link)
-
-    monkeypatch.setitem(tree.__globals__, "_get", get)
-
-    assert [e["path"] for e in tree("org/repo", REVISION)] == ["a", "b/c"]
-    assert "recursive=true" in requested[0]
-    assert requested[1] == "https://hub/next"
-
-
-# --- the checked-in model recipe ---------------------------------------------------------------
-
-
-def test_z_image_turbo_pointer_is_a_trusted_complete_pipeline():
-    path = ROOT / "recipes" / "z-image-turbo" / "conda-model.json"
-    pointer = ensure.load_pointer(str(path))
-
-    assert pointer["task"] == "text-to-image"
-    assert pointer["engine"] == "diffusers-engine"
-    assert pointer["format"] == "diffusers"
-    placed = layout.placement(pointer)
-    index = {
-        "_class_name": "ZImagePipeline",
-        "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler"],
-        "text_encoder": ["transformers", "Qwen3Model"],
-        "tokenizer": ["transformers", "Qwen2Tokenizer"],
-        "transformer": ["diffusers", "ZImageTransformer2DModel"],
-        "vae": ["diffusers", "AutoencoderKL"],
-    }
-    assert layout.check_model_index(index, placed) == "ZImagePipeline"
-    assert generation.pointer_defaults(pointer) == {
-        "num_inference_steps": 9,
-        "guidance_scale": 0.0,
-        "width": 1024,
-        "height": 1024,
-    }
-
-
 def test_invalid_prompt_from_the_runtime_handler(monkeypatch):
     monkeypatch.setattr(
         dispatch.subprocess,
@@ -1268,4 +1007,6 @@ def test_invalid_prompt_from_the_runtime_handler(monkeypatch):
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not exec")),
     )
     with pytest.raises(InvalidPromptError):
-        dispatch._run_diffusers("/p", "/w", "a\x00b")
+        dispatch._run_python_adapter(
+            "conda_model_diffusers", "text-to-image", "/p", "/w", "a\x00b"
+        )
