@@ -16,13 +16,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conda_model_core import dispatch
 from conda_model_diffusers import driver, generation, layout
 from conda_model_diffusers.exceptions import (
     DiffusersLayoutError,
     DiffusersOffloadError,
     GenerationRequestError,
 )
-from conda_model_runtime import dispatch
 
 from tests.helpers import file_entry
 from tests.helpers import pointer as shared_pointer

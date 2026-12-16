@@ -23,10 +23,10 @@ import os
 import sys
 import time
 
-from conda_model_runtime.dispatch import MSG_PREFIX_ENV, verbose_enabled
-from conda_model_runtime.ensure import load_pointer
-from conda_model_runtime.exceptions import PointerValidationError
-from conda_model_runtime.progress import StatusLine, fmt_elapsed
+from conda_model_core.dispatch import MSG_PREFIX_ENV, verbose_enabled
+from conda_model_core.ensure import load_pointer
+from conda_model_core.exceptions import PointerValidationError
+from conda_model_core.progress import StatusLine, fmt_elapsed
 
 from . import driver, generation, layout
 from .exceptions import (
