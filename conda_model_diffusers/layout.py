@@ -38,7 +38,7 @@ import tempfile
 import time
 from typing import TYPE_CHECKING
 
-from conda_model_runtime.ensure import validate_layout
+from conda_model_core.ensure import validate_layout
 
 from .exceptions import DiffusersLayoutError
 

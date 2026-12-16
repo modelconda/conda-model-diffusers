@@ -1,6 +1,6 @@
 """Errors raised by the diffusers adapter."""
 
-from conda_model_runtime.exceptions import ModelMaterializationError
+from conda_model_core.exceptions import ModelMaterializationError
 
 __all__ = ("DiffusersLayoutError", "DiffusersOffloadError", "GenerationRequestError")
 
