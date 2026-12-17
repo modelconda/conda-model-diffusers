@@ -101,7 +101,7 @@ def weights(tmp_path: Path) -> tuple[Path, dict]:
 
 # --- generation requests -----------------------------------------------------------------------
 
-NOW = datetime.datetime(2026, 10, 18, 12, 30, 5, tzinfo=datetime.timezone.utc)
+NOW = datetime.datetime(2026, 10, 18, 12, 30, 5, tzinfo=datetime.UTC)
 
 
 def test_build_uses_pointer_defaults_and_a_default_name(tmp_path, monkeypatch):

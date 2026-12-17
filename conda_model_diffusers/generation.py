@@ -123,7 +123,7 @@ def default_output(
     model_id: str, seed: int, now: datetime.datetime | None = None
 ) -> str:
     """``<cwd>/<model>-<UTC yyyymmdd-HHMMSS>-<seed>.png``."""
-    now = now or datetime.datetime.now(datetime.timezone.utc)
+    now = now or datetime.datetime.now(datetime.UTC)
     return os.path.abspath(f"{model_id}-{now:%Y%m%d-%H%M%S}-{seed}.png")
 
 
